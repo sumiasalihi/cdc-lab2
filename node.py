@@ -1,37 +1,158 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
 import json
 import os
+import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib import error, request
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ.get("NODE_ID", "node-a")
+PEERS_RAW = os.environ.get("PEERS", "")
+
+
+def parse_peers(raw: str) -> list[str]:
+    peers = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        url = item if item.startswith("http") else f"http://{item}"
+        url = url.rstrip("/")
+        if url not in peers:
+            peers.append(url)
+    return peers
+
+
+PEERS = parse_peers(PEERS_RAW)
+
+LOCK = threading.Lock()
+lamport_clock = 0
+messages: list[dict] = []
+seen_ids: set[str] = set()
+
+
+def send_with_retry(peer_url: str, payload: dict) -> None:
+    data = json.dumps(payload).encode("utf-8")
+    target = f"{peer_url}/internal/chat"
+    delay = 0.2
+    while True:
+        req = request.Request(
+            target,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with request.urlopen(req, timeout=1.0) as resp:
+                if 200 <= resp.status < 300:
+                    return
+        except (error.URLError, TimeoutError, OSError):
+            pass
+        time.sleep(delay)
+        delay = min(delay * 1.5, 2.0)
+
+
+def broadcast_message(payload: dict) -> None:
+    for peer in PEERS:
+        if peer.endswith(":8000") and NODE_ID in peer:
+            continue
+        threading.Thread(target=send_with_retry, args=(peer, payload), daemon=True).start()
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body):
-        data = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+    protocol_version = "HTTP/1.1"
 
-    def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+    def log_message(self, format, *args):
+        return
+
+    def _send_json(self, code: int, body: dict) -> None:
+        raw = json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
 
     def do_GET(self):
         if self.path == "/health":
-            return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+            self._send_json(200, {"status": "ok", "node": NODE_ID})
+            return
+
+        if self.path == "/log":
+            with LOCK:
+                out = [
+                    {
+                        "text": m["text"],
+                        "from": m["from"],
+                        "lamport": m["lamport"],
+                    }
+                    for m in messages
+                ]
+            self._send_json(200, {"messages": out})
+            return
+
+        self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        global lamport_clock
 
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path == "/say":
+            body = self._read_json()
+            text = body.get("text", "")
+            msg_id = str(uuid.uuid4())
 
-    def log_message(self, *args):
-        pass
+            with LOCK:
+                lamport_clock += 1
+                entry = {
+                    "id": msg_id,
+                    "text": text,
+                    "from": NODE_ID,
+                    "lamport": lamport_clock,
+                }
+                messages.append(entry)
+                seen_ids.add(msg_id)
+                payload = dict(entry)
+
+            self._send_json(200, {"status": "queued", "lamport": payload["lamport"]})
+            broadcast_message(payload)
+            return
+
+        if self.path == "/internal/chat":
+            msg = self._read_json()
+            msg_id = msg.get("id")
+            received_clock = int(msg.get("lamport", 0))
+            with LOCK:
+                lamport_clock = max(lamport_clock, received_clock) + 1
+                if msg_id and msg_id in seen_ids:
+                    self._send_json(200, {"status": "duplicate"})
+                    return
+                entry = {
+                    "id": msg_id or str(uuid.uuid4()),
+                    "text": msg.get("text", ""),
+                    "from": msg.get("from", ""),
+                    "lamport": received_clock,
+                }
+                seen_ids.add(entry["id"])
+                messages.append(entry)
+
+            self._send_json(200, {"status": "ok"})
+            return
+
+        self._send_json(404, {"error": "not found"})
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+def main():
+    server = ThreadingHTTPServer(("0.0.0.0", 8000), Handler)
+    print(f"[{NODE_ID}] listening on 0.0.0.0:8000 peers={PEERS}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
