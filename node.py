@@ -32,8 +32,27 @@ vc_clock = {}
 messages: list[dict] = []
 seen_ids: set[str] = set()
 pending: list[dict] = []
+kv_store: dict[str, list[dict]] = {}
 
 
+def clock_after(a: dict, b: dict) -> bool:
+    keys = set(a) | set(b)
+    return (
+        all(a.get(k, 0) >= b.get(k, 0) for k in keys)
+        and any(a.get(k, 0) > b.get(k, 0) for k in keys)
+
+    )
+
+def merge_version(key: str, incoming: dict) -> None:
+    with LOCK:
+        versions = kv_store.setdefault(key, [])
+        for old in versions:
+            if old["vc"] == incoming["vc"] and old["value"] == incoming["value"]:
+                return
+        if any(clock_after(old["vc"], incoming["vc"]) for old in versions):
+            return
+        versions[:] = [old for old in versions if not clock_after(incoming["vc"], old["vc"])]
+        versions.append(copy.deepcopy(incoming))
 
 
 def send_with_retry(peer_url: str, payload: dict) -> None:
@@ -55,6 +74,41 @@ def send_with_retry(peer_url: str, payload: dict) -> None:
             pass
         time.sleep(delay)
         delay = min(delay * 1.5, 2.0)
+
+
+
+
+
+def send_kv_version(peer_url: str, key: str, version: dict) -> None:
+    payload = {"key": key, "version": version}
+    data = json.dumps(payload).encode("utf-8")
+    target = f"{peer_url}/internal/kv"
+    delay = 0.2
+    while True:
+        req = request.Request(
+            target,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with request.urlopen(req, timeout=1.0) as resp:
+                if 200 <= resp.status < 300:
+                    return
+        except (error.URLError, TimeoutError, OSError):
+            pass
+        time.sleep(delay)
+        delay = min(delay * 1.5, 2.0)
+
+
+def broadcast_kv_version(key: str, version: dict) -> None:
+    for peer in PEERS:
+        threading.Thread(
+            target=send_kv_version,
+            args=(peer, key, version),
+            daemon=True,
+        ).start()
+
 
 
 def broadcast_message(payload: dict) -> None:
@@ -90,7 +144,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self._send_json(200, {"status": "ok", "node": NODE_ID})
+
             return
+        
 
         if self.path == "/log":
             with LOCK:
@@ -104,6 +160,13 @@ class Handler(BaseHTTPRequestHandler):
                     for m in messages
                 ]
             self._send_json(200, {"messages": out})
+            return
+
+        if self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+            with LOCK:
+                versions = copy.deepcopy(kv_store.get(key, []))
+            self._send_json(200, {"versions": versions})
             return
 
         self._send_json(404, {"error": "not found"})
@@ -198,9 +261,39 @@ class Handler(BaseHTTPRequestHandler):
                             progress = True
                             break
 
+        if self.path == "/internal/kv":
+            msg = self._read_json()
+            key = msg.get("key")
+            version = msg.get("version")
+            if not isinstance(key, str) or not isinstance(version, dict):
+                self._send_json(400, {"error": "invalid payload"})
+                return
+            merge_version(key, version)
+            self._send_json(200, {"status": "ok"})
+            return
+
             self._send_json(200, {"status": "ok"})
             return
         self._send_json(404, {"error": "not found"})
+
+    def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+            body = self._read_json()
+            context = body.get("context") or {}
+            with LOCK:
+                versions = kv_store.setdefault(key, [])
+                own_max = max((int(v.get("vc", {}).get(NODE_ID, 0)) for v in versions), default=0)
+                new_vc = {k: int(v) for k, v in context.items()}
+                new_vc[NODE_ID] = max(int(new_vc.get(NODE_ID, 0)), own_max) + 1
+                version = {"value": body.get("value"), "vc": new_vc}
+                if not any(clock_after(old["vc"], new_vc) for old in versions):
+                    versions[:] = [old for old in versions if not clock_after(new_vc, old["vc"])]
+                    versions.append(copy.deepcopy(version))
+            self._send_json(200, {"status": "ok"})
+            broadcast_kv_version(key, version)
+            return
+
 
 
 def main():
@@ -211,3 +304,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
