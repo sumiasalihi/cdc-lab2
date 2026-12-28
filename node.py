@@ -1,3 +1,4 @@
+import queue
 import copy
 import json
 import os
@@ -26,6 +27,14 @@ def parse_peers(raw: str) -> list[str]:
 
 PEERS = parse_peers(PEERS_RAW)
 
+def peer_url_for(node_id: str) -> str | None:
+    for peer in PEERS:
+        hostname = peer.split("//")[-1].split(":")[0]
+        if hostname == node_id:
+            return peer
+    return None
+
+
 LOCK = threading.Lock()
 lamport_clock = 0
 vc_clock = {}
@@ -33,6 +42,12 @@ messages: list[dict] = []
 seen_ids: set[str] = set()
 pending: list[dict] = []
 kv_store: dict[str, list[dict]] = {}
+balance = 1000
+transfer_seen: set[str] = set()
+snapshots: dict[str, dict] = {}
+
+outbound_queues = {peer: queue.Queue() for peer in PEERS}
+
 
 
 def clock_after(a: dict, b: dict) -> bool:
@@ -101,6 +116,46 @@ def send_kv_version(peer_url: str, key: str, version: dict) -> None:
         delay = min(delay * 1.5, 2.0)
 
 
+def enqueue_outbound(peer_url: str, path: str, payload: dict) -> None:
+    outbound_queues[peer_url].put((path, copy.deepcopy(payload)))
+
+
+def outbound_worker(peer_url: str) -> None:
+    while True:
+        path, payload = outbound_queues[peer_url].get()
+        data = json.dumps(payload).encode("utf-8")
+        target = f"{peer_url}{path}"
+        delay = 0.2
+
+        while True:
+            req = request.Request(
+                target,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with request.urlopen(req, timeout=1.0) as resp:
+                    if 200 <= resp.status < 300:
+                        break
+            except (error.URLError, TimeoutError, OSError):
+                pass
+
+            time.sleep(delay)
+            delay = min(delay * 1.5, 2.0)
+
+        outbound_queues[peer_url].task_done()
+
+
+def start_outbound_workers() -> None:
+    for peer in PEERS:
+        threading.Thread(
+            target=outbound_worker,
+            args=(peer,),
+            daemon=True,
+        ).start()
+
+
 def broadcast_kv_version(key: str, version: dict) -> None:
     for peer in PEERS:
         threading.Thread(
@@ -142,6 +197,29 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self):
+        if self.path == "/balance":
+            with LOCK:
+                current_balance = balance
+            self._send_json(200, {"balance": current_balance})
+            return
+
+        if self.path.startswith("/snapshot/"):
+            snapshot_id = self.path[len("/snapshot/"):]
+            with LOCK:
+                snap = snapshots.get(snapshot_id)
+                if snap is None:
+                    self._send_json(404, {"error": "snapshot not found"})
+                    return
+
+                result = {
+                    "done": snap["done"],
+                    "balance": snap["balance"],
+                    "in_flight": copy.deepcopy(snap["in_flight"]),
+                }
+
+            self._send_json(200, result)
+            return
+
         if self.path == "/health":
             self._send_json(200, {"status": "ok", "node": NODE_ID})
 
@@ -172,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
-        global lamport_clock
+        global lamport_clock, balance
 
         if self.path == "/say":
             body = self._read_json()
@@ -261,6 +339,150 @@ class Handler(BaseHTTPRequestHandler):
                             progress = True
                             break
 
+        if self.path == "/snapshot":
+            snapshot_id = str(uuid.uuid4())
+            peer_ids = {
+                peer.split("//")[-1].split(":")[0]
+                for peer in PEERS
+            }
+
+            marker_payload = {
+                "id": snapshot_id,
+                "from": NODE_ID,
+            }
+
+            with LOCK:
+                snapshots[snapshot_id] = {
+                    "done": not peer_ids,
+                    "balance": balance,
+                    "in_flight": {peer_id: [] for peer_id in peer_ids},
+                    "recording": set(peer_ids),
+                    "received_markers": set(),
+                }
+
+                for peer in PEERS:
+                    enqueue_outbound(
+                        peer, "/internal/snapshot", marker_payload
+                    )
+
+            self._send_json(200, {"id": snapshot_id})
+            return
+
+        if self.path == "/transfer":
+            body = self._read_json()
+            destination = body.get("to")
+            amount = body.get("amount")
+
+            if (
+                not isinstance(destination, str)
+                or not isinstance(amount, int)
+                or isinstance(amount, bool)
+                or amount <= 0
+            ):
+                self._send_json(400, {"error": "invalid transfer"})
+                return
+
+            peer_url = peer_url_for(destination)
+            if peer_url is None:
+                self._send_json(400, {"error": "unknown destination"})
+                return
+
+            with LOCK:
+                if balance < amount:
+                    self._send_json(400, {"error": "insufficient balance"})
+                    return
+
+                balance -= amount
+                payload = {
+                    "id": str(uuid.uuid4()),
+                    "from": NODE_ID,
+                    "amount": amount,
+                }
+                enqueue_outbound(
+                    peer_url, "/internal/transfer", payload
+                )
+
+            self._send_json(200, {"status": "sent", "id": payload["id"]})
+            return
+
+        if self.path == "/internal/transfer":
+            msg = self._read_json()
+            transfer_id = msg.get("id")
+            sender = msg.get("from")
+            amount = msg.get("amount")
+
+            if (
+                not isinstance(transfer_id, str)
+                or not isinstance(sender, str)
+                or not isinstance(amount, int)
+                or isinstance(amount, bool)
+                or amount <= 0
+            ):
+                self._send_json(400, {"error": "invalid transfer"})
+                return
+
+            with LOCK:
+                if transfer_id in transfer_seen:
+                    self._send_json(200, {"status": "duplicate"})
+                    return
+
+                transfer_seen.add(transfer_id)
+                balance += amount
+
+                for snap in snapshots.values():
+                    if not snap.get("done", False):
+                        if sender in snap.get("recording", set()):
+                            snap["in_flight"].setdefault(sender, []).append(amount)
+
+            self._send_json(200, {"status": "received"})
+            return
+
+        if self.path == "/internal/snapshot":
+            msg = self._read_json()
+            snapshot_id = msg.get("id")
+            sender = msg.get("from")
+
+            if not isinstance(snapshot_id, str) or not isinstance(sender, str):
+                self._send_json(400, {"error": "invalid marker"})
+                return
+
+            peer_ids = {
+                peer.split("//")[-1].split(":")[0]
+                for peer in PEERS
+            }
+
+            marker_payload = {
+                "id": snapshot_id,
+                "from": NODE_ID,
+            }
+            with LOCK:
+                snap = snapshots.get(snapshot_id)
+
+                if snap is None:
+                    snap = {
+                        "done": False,
+                        "balance": balance,
+                        "in_flight": {peer_id: [] for peer_id in peer_ids},
+                        "recording": peer_ids - {sender},
+                        "received_markers": {sender},
+                    }
+                    snapshots[snapshot_id] = snap
+
+                    for peer in PEERS:
+                        enqueue_outbound(
+                            peer, "/internal/snapshot", marker_payload
+                        )
+                else:
+                    snap["received_markers"].add(sender)
+                    snap["recording"].discard(sender)
+
+                snap["done"] = peer_ids.issubset(
+                    snap["received_markers"]
+                )
+
+            self._send_json(200, {"status": "marker received"})
+            return
+
         if self.path == "/internal/kv":
             msg = self._read_json()
             key = msg.get("key")
@@ -297,6 +519,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    start_outbound_workers()
     server = ThreadingHTTPServer(("0.0.0.0", 8000), Handler)
     print(f"[{NODE_ID}] listening on 0.0.0.0:8000 peers={PEERS}", flush=True)
     server.serve_forever()
