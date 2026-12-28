@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import threading
@@ -27,6 +28,7 @@ PEERS = parse_peers(PEERS_RAW)
 
 LOCK = threading.Lock()
 lamport_clock = 0
+vc_clock = {}
 messages: list[dict] = []
 seen_ids: set[str] = set()
 
@@ -92,6 +94,7 @@ class Handler(BaseHTTPRequestHandler):
                         "text": m["text"],
                         "from": m["from"],
                         "lamport": m["lamport"],
+                        "vc": copy.deepcopy(m.get("vc", {})),
                     }
                     for m in messages
                 ]
@@ -110,11 +113,13 @@ class Handler(BaseHTTPRequestHandler):
 
             with LOCK:
                 lamport_clock += 1
+                vc_clock[NODE_ID] = vc_clock.get(NODE_ID, 0) + 1
                 entry = {
                     "id": msg_id,
                     "text": text,
                     "from": NODE_ID,
                     "lamport": lamport_clock,
+                    "vc": copy.deepcopy(vc_clock),
                 }
                 messages.append(entry)
                 seen_ids.add(msg_id)
@@ -128,8 +133,11 @@ class Handler(BaseHTTPRequestHandler):
             msg = self._read_json()
             msg_id = msg.get("id")
             received_clock = int(msg.get("lamport", 0))
+            received_vc = msg.get("vc") or {}
             with LOCK:
                 lamport_clock = max(lamport_clock, received_clock) + 1
+                for k, v in received_vc.items(): vc_clock[k] = max(vc_clock.get(k, 0), int(v))
+                vc_clock[NODE_ID] = vc_clock.get(NODE_ID, 0) + 1
                 if msg_id and msg_id in seen_ids:
                     self._send_json(200, {"status": "duplicate"})
                     return
@@ -138,6 +146,7 @@ class Handler(BaseHTTPRequestHandler):
                     "text": msg.get("text", ""),
                     "from": msg.get("from", ""),
                     "lamport": received_clock,
+                    "vc": {k: int(v) for k, v in received_vc.items()},
                 }
                 seen_ids.add(entry["id"])
                 messages.append(entry)
