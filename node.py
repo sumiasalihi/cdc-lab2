@@ -31,6 +31,9 @@ lamport_clock = 0
 vc_clock = {}
 messages: list[dict] = []
 seen_ids: set[str] = set()
+pending: list[dict] = []
+
+
 
 
 def send_with_retry(peer_url: str, payload: dict) -> None:
@@ -56,6 +59,8 @@ def send_with_retry(peer_url: str, payload: dict) -> None:
 
 def broadcast_message(payload: dict) -> None:
     for peer in PEERS:
+
+
         if peer.endswith(":8000") and NODE_ID in peer:
             continue
         threading.Thread(target=send_with_retry, args=(peer, payload), daemon=True).start()
@@ -112,6 +117,13 @@ class Handler(BaseHTTPRequestHandler):
             msg_id = str(uuid.uuid4())
 
             with LOCK:
+
+                seen_counts = {}
+                for m in messages:
+    
+                    sender = m.get("from",  "")
+                    seen_counts[sender] = seen_counts.get(sender, 0) + 1
+
                 lamport_clock += 1
                 vc_clock[NODE_ID] = vc_clock.get(NODE_ID, 0) + 1
                 entry = {
@@ -120,6 +132,7 @@ class Handler(BaseHTTPRequestHandler):
                     "from": NODE_ID,
                     "lamport": lamport_clock,
                     "vc": copy.deepcopy(vc_clock),
+                    "seen": copy.deepcopy(seen_counts),
                 }
                 messages.append(entry)
                 seen_ids.add(msg_id)
@@ -134,26 +147,59 @@ class Handler(BaseHTTPRequestHandler):
             msg_id = msg.get("id")
             received_clock = int(msg.get("lamport", 0))
             received_vc = msg.get("vc") or {}
+            received_seen = msg.get("seen") or {}
+
+            incoming = {
+                "id": msg_id or str(uuid.uuid4()),
+                "text": msg.get("text", ""),
+                "from": msg.get("from", ""),
+                "lamport": received_clock,
+                "vc": {k: int(v) for k, v in received_vc.items()},
+                "seen": {k: int(v) for k, v in received_seen.items()},
+            }
+
             with LOCK:
-                lamport_clock = max(lamport_clock, received_clock) + 1
-                for k, v in received_vc.items(): vc_clock[k] = max(vc_clock.get(k, 0), int(v))
-                vc_clock[NODE_ID] = vc_clock.get(NODE_ID, 0) + 1
-                if msg_id and msg_id in seen_ids:
+                pending_ids = {m["id"] for m in pending}
+
+                if incoming["id"] in seen_ids or incoming["id"] in pending_ids:
                     self._send_json(200, {"status": "duplicate"})
                     return
-                entry = {
-                    "id": msg_id or str(uuid.uuid4()),
-                    "text": msg.get("text", ""),
-                    "from": msg.get("from", ""),
-                    "lamport": received_clock,
-                    "vc": {k: int(v) for k, v in received_vc.items()},
-                }
-                seen_ids.add(entry["id"])
-                messages.append(entry)
+
+                pending.append(incoming)
+
+                progress = True
+                while progress:
+                    progress = False
+
+                    counts = {}
+                    for m in messages:
+                        sender = m.get("from", "")
+                        counts[sender] = counts.get(sender, 0) + 1
+
+                    for waiting in pending:
+                        ready = all(
+                            counts.get(sender, 0) >= required
+                            for sender, required in waiting["seen"].items()
+                        )
+
+                        if ready:
+                            lamport_clock = max(
+                                lamport_clock, waiting["lamport"]
+                            ) + 1
+
+                            for k, v in waiting["vc"].items():
+                                vc_clock[k] = max(vc_clock.get(k, 0), v)
+
+                            vc_clock[NODE_ID] = vc_clock.get(NODE_ID, 0) + 1
+
+                            messages.append(waiting)
+                            seen_ids.add(waiting["id"])
+                            pending.remove(waiting)
+                            progress = True
+                            break
 
             self._send_json(200, {"status": "ok"})
             return
-
         self._send_json(404, {"error": "not found"})
 
 
